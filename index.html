@@ -129,6 +129,7 @@
       <div style="text-align:center">
         <div class="pace" id="pace">--:--</div>
         <div class="paceState" id="paceState">min/km</div>
+        <div id="speedKmh" style="margin-top:4px;font-size:16px;font-weight:800;color:#8ea0b0;font-variant-numeric:tabular-nums">0.0 km/h</div>
       </div>
       <div class="grid3">
         <div class="stat"><div class="v" id="stDist">0.00</div><div class="k">km total</div></div>
@@ -405,7 +406,7 @@ var S = {
   stepStartT:0, stepStartDist:0,
   totalDist:0, elevGain:0, elevLoss:0,
   lastPos:null, lastAlt:null, altBuffer:[],
-  paceInst:null, paceWin:[],
+  paceInst:null, speedInst:null, paceWin:[], lastFixT:0,
   watchId:null, tickId:null,
   splits:[], track:[], curSplit:null,
   lastFeedback:0
@@ -416,7 +417,7 @@ function startSession(id){
   initAudio(); startBgAudio(); requestWake();
   S.active=true; S.paused=false; S.routine=r; S.stepIdx=0; S.t0=Date.now();
   S.tPausedTotal=0; S.totalDist=0; S.elevGain=0; S.elevLoss=0; S.lastPos=null; S.lastAlt=null;
-  S.altBuffer=[]; S.paceInst=null; S.paceWin=[]; S.splits=[]; S.track=[]; S.lastFeedback=0; S.curSplit=null;
+  S.altBuffer=[]; S.paceInst=null; S.speedInst=null; S.paceWin=[]; S.lastFixT=0; S.splits=[]; S.track=[]; S.lastFeedback=0; S.curSplit=null;
   go('run');
   document.querySelector('nav').style.display='none';
   startGPS();
@@ -447,17 +448,14 @@ function onPos(pos){
   if(c.accuracy>35) setGps('warn'); else setGps('ok');
   var p={lat:c.latitude, lon:c.longitude, alt:c.altitude, t:pos.timestamp, acc:c.accuracy, spd:c.speed};
 
+  // velocidad instantanea: preferimos la del GPS (efecto Doppler, la mas fiel en iPhone)
+  var spdNow = (c.speed!=null && c.speed>=0 && isFinite(c.speed)) ? c.speed : null;
   if(S.lastPos){
     var d=haversine(S.lastPos,p);
     var dt=(p.t-S.lastPos.t)/1000;
+    if(spdNow==null && dt>0 && d<12*dt) spdNow = d/dt; // respaldo: distancia/tiempo
     if(dt>0 && d<12*dt){
-      if(d>0.5 || (c.speed&&c.speed>0.3)){ S.totalDist+=d; if(S.curSplit) S.curSplit.dist+=d; }
-      var spd = (c.speed!=null && c.speed>=0)? c.speed : (dt>0? d/dt : 0);
-      S.paceWin.push({spd:spd, t:p.t});
-      var cutoff=p.t-8000; S.paceWin=S.paceWin.filter(function(x){return x.t>=cutoff;});
-      var sum=0; for(var i=0;i<S.paceWin.length;i++) sum+=S.paceWin[i].spd;
-      var avgSpd=sum/S.paceWin.length;
-      S.paceInst = avgSpd>0.3 ? (1000/avgSpd) : null;
+      if(d>0.5 || (spdNow&&spdNow>0.3)){ S.totalDist+=d; if(S.curSplit) S.curSplit.dist+=d; }
     }
     if(p.alt!=null && !isNaN(p.alt)){
       S.altBuffer.push(p.alt); if(S.altBuffer.length>5) S.altBuffer.shift();
@@ -468,6 +466,16 @@ function onPos(pos){
         if(Math.abs(dAlt)>=0.7){ if(dAlt>0)S.elevGain+=dAlt; else S.elevLoss+=-dAlt; S.lastAlt=smooth; }
       } else S.lastAlt=smooth;
     }
+  }
+  // suavizado corto (5 s) para una lectura estable pero responsiva
+  if(spdNow!=null){
+    S.paceWin.push({spd:spdNow, t:p.t});
+    var cutoff=p.t-5000; S.paceWin=S.paceWin.filter(function(x){return x.t>=cutoff;});
+    var sum=0; for(var i=0;i<S.paceWin.length;i++) sum+=S.paceWin[i].spd;
+    var avgSpd=sum/S.paceWin.length;
+    S.speedInst = avgSpd;                                 // m/s
+    S.paceInst = avgSpd>0.3 ? (1000/avgSpd) : null;       // seg/km
+    S.lastFixT = Date.now();
   }
   S.lastPos=p;
   S.track.push([+c.latitude.toFixed(6),+c.longitude.toFixed(6), c.altitude!=null?Math.round(c.altitude):null, Math.round((Date.now()-S.t0)/1000)]);
@@ -506,6 +514,8 @@ function advance(){
 // ---------- loop ----------
 function tick(){
   if(!S.active) return;
+  // si hace >4 s que no llega un dato del GPS, mostramos 0 (fiel: no dato = no velocidad)
+  if(S.lastFixT && Date.now()-S.lastFixT>4000){ S.speedInst=0; S.paceInst=null; S.paceWin=[]; }
   if(!S.paused && stepDone()) advance();
   updateRunUI();
   if(!S.paused) paceFeedback();
@@ -583,6 +593,9 @@ function updateRunUI(){
   }
   var pEl=document.getElementById('pace'), psEl=document.getElementById('paceState');
   pEl.textContent=secToPaceStr(S.paceInst);
+  // velocidad real en km/h
+  var kmh = (S.speedInst!=null? S.speedInst*3.6 : 0);
+  document.getElementById('speedKmh').textContent = kmh.toFixed(1)+' km/h';
   if(st.paceMin&&st.paceMax&&S.paceInst){
     var tol=Number(settings.tol)||8;
     if(S.paceInst<st.paceMin-tol){pEl.style.color='#f43f5e';psEl.textContent='muy rapido';psEl.style.color='#f43f5e';}
